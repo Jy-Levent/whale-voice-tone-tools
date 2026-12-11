@@ -94,6 +94,7 @@
 
 <h1>鲸鲸 · 语音预设编辑器</h1>
 <div class="sub">改「遇到哪些词 → 放哪个音效」。保存后写入 <code>data/voice-presets.json</code>，规则改完下次语音合成即生效。</div>
+<div class="sub" style="margin-top:-4px;font-size:12px;opacity:.75">鲸鲸 <b>4.3</b> 起：插件优先读设置页的 <code>presetsJson</code>，留空才读这个文件；<code>breaks</code>（标签插在哪个标点后）自 4.3 起失效，位置由插件固定规则决定。</div>
 
 <div id="noSupport" class="warnbox hidden">
   这个浏览器不支持直接读写本地文件。请用 <b>Edge</b> 或 <b>Chrome</b> 打开本页面。
@@ -104,6 +105,7 @@
   <select id="presetSelect" style="width:220px" disabled></select>
   <button id="btnNew" disabled>＋ 新建预设</button>
   <button id="btnSave" class="primary" disabled>保存到文件</button>
+  <button id="btnExport" class="ghost" disabled title="把当前整份预设复制到剪贴板，可直接粘进插件设置页的 presetsJson">复制 presetsJson</button>
   <button id="btnReload" class="ghost" disabled>重新读取</button>
   <span id="status" class="status">未连接文件</span>
 </div>
@@ -146,6 +148,10 @@
         <input type="text" id="fDesc">
       </label>
       <label class="field">
+        <span>语音概率 voiceChance（0-100，插件按它掷骰子；留空 = 跟随应用里的总概率）</span>
+        <input type="number" id="fChance" min="0" max="100" step="5" placeholder="例如 10">
+      </label>
+      <label class="field">
         <span>是否当前使用</span>
         <div style="padding-top:4px">
           <button id="btnSetActive" class="primary">✓ 启用这一套</button>
@@ -158,11 +164,11 @@
       <span class="hint" style="margin:0;align-self:center" id="presetCount"></span>
     </div>
     <label class="field">
-      <span>语气指令 instructions（写入 voice-send.json，需要点「同步语气」）</span>
+      <span>语气指令 instructions（保存时自动写进 voice-send.json）</span>
       <textarea id="fInstr" rows="4"></textarea>
     </label>
-    <button id="btnApplyInstr">把这段语气同步到 voice-send.json</button>
-    <div class="hint">语气指令是给 TTS 的整体表演指导；它和标签规则相互独立。</div>
+    <button id="btnApplyInstr">手动再同步一次语气</button>
+    <div class="hint">语气指令是给 TTS 的整体表演指导；它和标签规则相互独立。保存预设时会自动同步，这里是补一次。</div>
   </div>
 
   <div class="panel">
@@ -218,6 +224,7 @@ const IS_SERVER = location.protocol === "http:";
 
 const state = {
   dirHandle: null,
+  dataDir: null,
   fileHandle: null,
   data: null,
   current: null,
@@ -265,6 +272,7 @@ async function pickDirectory() {
       return;
     }
     state.dirHandle = root;
+    state.dataDir = dataDir;
     state.fileHandle = fileHandle;
     await reload();
   } catch (err) {
@@ -316,7 +324,9 @@ async function save() {
       });
       if (!res.ok) throw new Error("HTTP " + res.status);
       state.dirty = false;
-      setStatus("已保存到 voice-presets.json", "ok");
+      const synced = await applyInstructions(true, state.data.presets[state.data.active]);
+      setStatus(synced ? "已保存，语气指令已同步到 voice-send.json" : "已保存到 voice-presets.json（4.3 起插件每轮自带语气，这里不同步也没关系）",
+        synced ? "ok" : "");
     } catch (err) {
       setStatus("保存失败：" + (err && err.message ? err.message : err), "err");
     }
@@ -328,21 +338,60 @@ async function save() {
     await writable.write(JSON.stringify(state.data, null, 2));
     await writable.close();
     state.dirty = false;
-    setStatus("已保存到 voice-presets.json", "ok");
+    const synced = await applyInstructions(true, state.data.presets[state.data.active]);
+    setStatus(synced ? "已保存，语气指令已同步到 voice-send.json" : "已保存到 voice-presets.json（4.3 起插件每轮自带语气，这里不同步也没关系）",
+      synced ? "ok" : "");
   } catch (err) {
     setStatus("保存失败：" + (err && err.message ? err.message : err), "err");
   }
 }
 
-async function applyInstructions(silent) {
-  const preset = currentPreset();
+/** 4.3+：把整份预设复制成 JSON，可直接粘到「插件市场 → 已安装 → 设置」的 presetsJson */
+async function exportPresetsJson() {
+  if (!state.data) return;
+  const text = JSON.stringify(state.data, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus("已复制预设 JSON（" + text.length + " 字），粘到插件设置页的 presetsJson 即可", "ok");
+  } catch (err) {
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.style.cssText = "width:100%;height:220px;margin-top:10px;font-family:monospace;font-size:12px";
+    $("drop").classList.remove("hidden");
+    $("drop").appendChild(box);
+    box.select();
+    setStatus("剪贴板不可用，请手动复制下方内容", "err");
+  }
+}
+
+async function applyInstructions(silent, presetOverride) {
+  const preset = presetOverride || currentPreset();
   if (!preset) return false;
   const text = String(preset.instructions || "").trim();
   if (!IS_SERVER) {
-    if (!silent) {
-      setStatus("双击打开的模式不能改 voice-send.json；请用「启动语音编辑器.bat」打开，或执行 voice_preset.py use " + state.current, "err");
+    if (!state.dataDir) {
+      if (!silent) setStatus("请先点「选择 WhaleGirl 目录」授权 data 目录", "err");
+      return false;
     }
-    return false;
+    try {
+      const fh = await state.dataDir.getFileHandle("voice-send.json", { create: false });
+      const file = await fh.getFile();
+      const send = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+      send.Instructions = text;
+      const provider = String(send.Provider || "breezeblue");
+      if (send.Profiles && send.Profiles[provider]) send.Profiles[provider].Instructions = text;
+      // 与启动器一致：非 ASCII 全部转成 \uXXXX，否则它可能读不进来
+      const encoded = JSON.stringify(send).replace(/[\u0080-\uFFFF]/g, (ch) =>
+        "\\u" + ch.codePointAt(0).toString(16).padStart(4, "0"));
+      const writable = await fh.createWritable();
+      await writable.write(encoded);
+      await writable.close();
+      if (!silent) setStatus("语气已同步到 voice-send.json（" + text.length + " 字符）", "ok");
+      return true;
+    } catch (err) {
+      setStatus("同步失败：" + (err && err.message ? err.message : err), "err");
+      return false;
+    }
   }
   try {
     const res = await fetch("/api/apply-instructions", {
@@ -367,6 +416,7 @@ function renderAll() {
   $("presetSelect").disabled = false;
   $("btnNew").disabled = false;
   $("btnSave").disabled = false;
+  $("btnExport").disabled = false;
   $("btnReload").disabled = false;
 
   const sel = $("presetSelect");
@@ -388,6 +438,8 @@ function renderPreset() {
   $("fName").value = preset.name || "";
   $("fDesc").value = preset.desc || "";
   $("fInstr").value = preset.instructions || "";
+  $("fChance").value = preset.voiceChance === undefined || preset.voiceChance === null
+    ? "" : preset.voiceChance;
   const isActive = state.current === state.data.active;
   const btnActive = $("btnSetActive");
   btnActive.textContent = isActive ? "当前使用中 ✓" : "设为当前使用";
@@ -580,6 +632,7 @@ function updatePreview() {
 /* ---------- 事件绑定 ---------- */
 $("btnPick").addEventListener("click", pickDirectory);
 $("btnSave").addEventListener("click", save);
+$("btnExport").addEventListener("click", exportPresetsJson);
 $("btnApplyInstr").addEventListener("click", applyInstructions);
 $("btnReload").addEventListener("click", () => {
   if (state.dirty && !confirm("有未保存的修改，重新读取会丢掉，继续？")) return;
@@ -614,6 +667,18 @@ $("fDesc").addEventListener("input", (e) => {
 $("fInstr").addEventListener("input", (e) => {
   const preset = currentPreset(); if (!preset) return;
   preset.instructions = e.target.value; markDirty();
+});
+
+$("fChance").addEventListener("input", (e) => {
+  const preset = currentPreset(); if (!preset) return;
+  const raw = e.target.value.trim();
+  if (raw === "") {
+    delete preset.voiceChance;
+  } else {
+    const n = Number(raw);
+    preset.voiceChance = Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+  }
+  markDirty();
 });
 
 $("btnAddRule").addEventListener("click", () => {
